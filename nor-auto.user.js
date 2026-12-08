@@ -1,0 +1,221 @@
+// ==UserScript==
+// @name         Norvane Idle 自动打 Boss
+// @namespace    https://github.com/rzj0506/nor-auto
+// @version      1.0.0
+// @description  勾选后尝试打一轮全部可挑战的 Boss，此后每 30 分钟尝试一次。
+// @match        https://ro-idle.pages.dev/*
+// @run-at       document-idle
+// @grant        none
+// @noframes
+// @homepageURL  https://github.com/rzj0506/nor-auto
+// @updateURL    https://raw.githubusercontent.com/rzj0506/nor-auto/main/nor-auto.user.js
+// @downloadURL  https://raw.githubusercontent.com/rzj0506/nor-auto/main/nor-auto.user.js
+// ==/UserScript==
+
+(() => {
+    'use strict';
+
+    const INTERVAL = 30 * 60 * 1000;
+    const RETRY_DELAY = 10 * 1000;
+    const SCHEDULE_KEY = 'nor-auto.next-boss-hunt-at';
+    const QUEUE = '.fila-janela .fila-de-chefes';
+    const ENTRY = '[data-guia="abas-da-cidade"] button, button.room-action';
+    const ENTRY_LABEL = /^(?:fila(?: de chefes)?|(?:boss )?queue)$/i;
+    const HUNT_ALL = /^(?:caçar todos|hunt all)\s*\(\s*(\d+)\s*\/\s*(\d+)\s*\)$/i;
+    const PANEL_ID = 'nor-auto-boss-control';
+
+    if (document.getElementById(PANEL_ID)) return;
+
+    const panel = document.createElement('div');
+    panel.id = PANEL_ID;
+    panel.translate = false;
+    const controls = panel.attachShadow({ mode: 'open' });
+    controls.innerHTML = `
+        <style>
+            :host {
+                position: fixed;
+                z-index: 2147483640;
+                left: 12px;
+                bottom: max(12px, env(safe-area-inset-bottom));
+                max-width: calc(100vw - 24px);
+                padding: 7px 11px;
+                border: 1px solid #74809a;
+                border-radius: 9px;
+                background: #172238;
+                color: #f4f7ff;
+                font: 13px/1.4 system-ui, sans-serif;
+                box-shadow: 0 2px 9px #0004;
+            }
+            label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+            input { margin: 0; width: 16px; height: 16px; accent-color: #a7c5ff; }
+            output { display: block; margin-top: 2px; color: #c8d5ee; font-size: 12px; }
+        </style>
+        <label><input type="checkbox">自动打 Boss</label>
+        <output></output>
+    `;
+    document.body.append(panel);
+
+    const toggle = controls.querySelector('input');
+    const status = controls.querySelector('output');
+    let working = false;
+    let retryAt = 0;
+    let waiting = '';
+
+    function nextHunt() {
+        return Number(localStorage.getItem(SCHEDULE_KEY)) || 0;
+    }
+
+    function render() {
+        const next = nextHunt();
+        toggle.checked = next > 0;
+        const remaining = Math.ceil((next - Date.now()) / 60_000);
+        const message = !next ? '已关闭' : remaining > 0 ? `下次约 ${remaining} 分钟后`
+            : waiting || '正在检查 Boss 队列';
+        if (status.value !== message) status.value = message;
+    }
+
+    function visible(element) {
+        return element?.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible';
+    }
+
+    function clickable(button) {
+        return visible(button) && !button.matches(':disabled, [aria-disabled="true"], .trancado');
+    }
+
+    function label(button) {
+        return button.textContent.trim().replace(/\s+/g, ' ');
+    }
+
+    function visibleElements(selector) {
+        return Array.from(document.querySelectorAll(selector)).filter(visible);
+    }
+
+    async function waitFor(find) {
+        const deadline = Date.now() + 2500;
+        do {
+            const result = find();
+            if (result) return result;
+            await new Promise(resolve => setTimeout(resolve, 80));
+        } while (Date.now() < deadline);
+        return find();
+    }
+
+    async function attempt(scheduledAt) {
+        const stillDue = () => nextHunt() === scheduledAt;
+        let queue = visibleElements(QUEUE)[0];
+        const backdrops = visibleElements('.modal-backdrop');
+        const summary = visibleElements('.resumo-da-fila')[0];
+        let openedQueue = false;
+
+        if (visibleElements('button.room-action.velocidade').length) return '等待当前 Boss 或塔层战斗结束';
+        if (backdrops.some(item => !item.contains(queue ?? summary ?? null))) return '等待游戏窗口关闭';
+
+        try {
+            if (!queue) {
+                const entry = visibleElements(ENTRY).find(button => clickable(button) && ENTRY_LABEL.test(label(button)));
+                if (!entry) return '等待 Boss 队列入口可用';
+                if (summary) {
+                    const close = summary.querySelector('.caixa-acoes > button.primary-button');
+                    if (!clickable(close)) return '等待 Boss 战报关闭';
+                    close.click();
+                    if (!await waitFor(() => !visible(summary))) return '等待 Boss 战报关闭';
+                }
+                if (!stillDue() || !clickable(entry)) return '等待 Boss 队列入口可用';
+                openedQueue = true;
+                entry.click();
+                queue = await waitFor(() => visibleElements(QUEUE)[0]);
+                if (!queue) return '等待游戏打开 Boss 队列';
+            }
+
+            const filters = queue.querySelector('.fila-coluna + .fila-coluna .room-details-section');
+            if (!filters) return '等待当前 Boss 队列结束';
+            const buttons = Array.from(filters.querySelectorAll('button'));
+            const all = buttons.find(button => /^(?:todos|all)$/i.test(label(button)));
+            if (!clickable(all)) return '等待全部 Boss 筛选可用';
+
+            // The game's hunt-all button uses the current filters and Repeat checkbox.
+            const limitingFilters = buttons.filter(button =>
+                /^(?:só prontos|ready only|falta no bestiário|missing in bestiary)$/i.test(label(button)));
+            const repeat = queue.querySelector('.fila-repetir input[type="checkbox"]');
+            if (!repeat) return '等待 Boss 队列设置加载';
+            if (!stillDue()) return '';
+            if (!all.classList.contains('ativo')) all.click();
+            for (const button of limitingFilters) {
+                if (clickable(button) && button.classList.contains('ativo')) button.click();
+            }
+            if (repeat.checked) repeat.click();
+
+            const filtersReady = await waitFor(() => all.classList.contains('ativo') && !repeat.checked
+                && limitingFilters.every(button => !button.classList.contains('ativo')));
+            if (!stillDue() || !visible(queue)) return '';
+            if (visibleElements('.modal-backdrop').some(item => !item.contains(queue))) return '等待游戏窗口关闭';
+            if (!filtersReady) return '等待全部 Boss 筛选更新';
+
+            const hunt = Array.from(queue.querySelectorAll('.fila-botoes button'))
+                .find(button => HUNT_ALL.test(label(button)));
+            const count = hunt && HUNT_ALL.exec(label(hunt));
+            if (!count) return '等待 hunt all 按钮可用';
+            const ready = Number(count[1]) > 0;
+            if (ready && !clickable(hunt)) return '等待 hunt all 按钮可用';
+
+            // Claim the next time before dispatching the game's click.
+            const next = Date.now() + INTERVAL;
+            localStorage.setItem(SCHEDULE_KEY, String(next));
+            if (!ready) return '';
+            hunt.click();
+            if (await waitFor(() => !visible(queue))) return '';
+            if (nextHunt() === next) localStorage.setItem(SCHEDULE_KEY, String(scheduledAt));
+            return '等待游戏确认 Boss 队列已启动';
+        } finally {
+            // The game closes the queue on launch. Dismiss only a queue we opened.
+            if (openedQueue && visible(queue)
+                && !visibleElements('.modal-backdrop').some(item => !item.contains(queue))) {
+                const close = queue.closest('.fila-janela')?.querySelector(':scope > .janela-topo > .modal-close');
+                if (clickable(close)) close.click();
+            }
+        }
+    }
+
+    async function tick() {
+        render();
+        const next = nextHunt();
+        if (!next || working || Date.now() < Math.max(next, retryAt)) return;
+        working = true;
+        try {
+            const run = async () => {
+                if (nextHunt() === next) waiting = await attempt(next);
+            };
+            if (navigator.locks) {
+                await navigator.locks.request(SCHEDULE_KEY, { ifAvailable: true }, lock => lock && run());
+            } else {
+                await run();
+            }
+        } catch (error) {
+            console.warn('[Norvane Idle 自动打 Boss]', error);
+            waiting = '操作失败，稍后重试';
+        } finally {
+            working = false;
+            retryAt = Date.now() + RETRY_DELAY;
+            render();
+        }
+    }
+
+    function scheduleChanged() {
+        retryAt = 0;
+        waiting = '';
+        void tick();
+    }
+
+    toggle.addEventListener('change', () => {
+        if (toggle.checked) localStorage.setItem(SCHEDULE_KEY, String(Date.now()));
+        else localStorage.removeItem(SCHEDULE_KEY);
+        scheduleChanged();
+    });
+    window.addEventListener('storage', event => {
+        if (event.key === SCHEDULE_KEY || event.key === null) scheduleChanged();
+    });
+    window.addEventListener('pageshow', tick);
+    document.addEventListener('visibilitychange', tick);
+    setInterval(tick, 5000);
+    void tick();
+})();
