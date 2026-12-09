@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Norvane Idle 自动打 Boss
 // @namespace    https://github.com/rzj0506/nor-auto
-// @version      1.1.0
+// @version      1.1.1
 // @description  勾选后尝试打一轮全部可挑战的 Boss，此后每 30 分钟尝试一次。
 // @match        https://ro-idle.pages.dev/*
 // @run-at       document-idle
@@ -21,6 +21,7 @@
     const POSITION_KEY = 'nor-auto.boss-panel-position';
     const QUEUE = '.fila-janela .fila-de-chefes';
     const SUMMARY = '.resumo-da-fila';
+    const REST_SCREEN = '.tela-de-descanso';
     const ENTRY = '[data-guia="abas-da-cidade"] button, button.room-action';
     const ENTRY_LABEL = /^(?:fila(?: de chefes)?|(?:boss )?queue)$/i;
     const HUNT_ALL = /^(?:caçar todos|hunt all)\s*\(\s*(\d+)\s*\/\s*(\d+)\s*\)$/i;
@@ -191,6 +192,17 @@
 
     async function attempt(scheduledAt) {
         const stillDue = () => nextHunt() === scheduledAt;
+        const restScreen = visibleElements(REST_SCREEN)[0];
+        if (restScreen) {
+            // The game resets its inactivity timer on pointerdown and exits rest on click.
+            restScreen.dispatchEvent(new PointerEvent('pointerdown', {
+                bubbles: true, pointerType: 'mouse', isPrimary: true
+            }));
+            restScreen.click();
+            if (!await waitFor(() => visibleElements(REST_SCREEN).length === 0)) return '等待游戏退出挂机界面';
+            if (!stillDue()) return '';
+        }
+
         let queue = visibleElements(QUEUE)[0];
         const backdrops = visibleElements('.modal-backdrop');
         const summary = visibleElements(SUMMARY)[0];
