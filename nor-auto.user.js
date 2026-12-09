@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Norvane Idle 自动打 Boss
 // @namespace    https://github.com/rzj0506/nor-auto
-// @version      1.0.0
+// @version      1.1.0
 // @description  勾选后尝试打一轮全部可挑战的 Boss，此后每 30 分钟尝试一次。
 // @match        https://ro-idle.pages.dev/*
 // @run-at       document-idle
@@ -18,7 +18,9 @@
     const INTERVAL = 30 * 60 * 1000;
     const RETRY_DELAY = 10 * 1000;
     const SCHEDULE_KEY = 'nor-auto.next-boss-hunt-at';
+    const POSITION_KEY = 'nor-auto.boss-panel-position';
     const QUEUE = '.fila-janela .fila-de-chefes';
+    const SUMMARY = '.resumo-da-fila';
     const ENTRY = '[data-guia="abas-da-cidade"] button, button.room-action';
     const ENTRY_LABEL = /^(?:fila(?: de chefes)?|(?:boss )?queue)$/i;
     const HUNT_ALL = /^(?:caçar todos|hunt all)\s*\(\s*(\d+)\s*\/\s*(\d+)\s*\)$/i;
@@ -37,6 +39,8 @@
                 z-index: 2147483640;
                 left: 12px;
                 bottom: max(12px, env(safe-area-inset-bottom));
+                box-sizing: border-box;
+                width: max-content;
                 max-width: calc(100vw - 24px);
                 padding: 7px 11px;
                 border: 1px solid #74809a;
@@ -46,17 +50,37 @@
                 font: 13px/1.4 system-ui, sans-serif;
                 box-shadow: 0 2px 9px #0004;
             }
+            .control-row { display: flex; align-items: center; gap: 8px; }
+            .drag-handle {
+                display: grid;
+                place-items: center;
+                width: 22px;
+                height: 24px;
+                border-radius: 4px;
+                background: #ffffff16;
+                color: #c8d5ee;
+                cursor: grab;
+                touch-action: none;
+                user-select: none;
+            }
+            .drag-handle:active { cursor: grabbing; }
             label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
             input { margin: 0; width: 16px; height: 16px; accent-color: #a7c5ff; }
             output { display: block; margin-top: 2px; color: #c8d5ee; font-size: 12px; }
         </style>
-        <label><input type="checkbox">自动打 Boss</label>
+        <div class="control-row">
+            <span class="drag-handle" title="拖动悬浮框" aria-hidden="true">⠿</span>
+            <label><input type="checkbox">自动打 Boss</label>
+        </div>
         <output></output>
     `;
     document.body.append(panel);
 
     const toggle = controls.querySelector('input');
     const status = controls.querySelector('output');
+    const dragHandle = controls.querySelector('.drag-handle');
+    let savedPosition = localStorage.getItem(POSITION_KEY)?.split(',').map(Number);
+    let drag = null;
     let working = false;
     let retryAt = 0;
     let waiting = '';
@@ -65,13 +89,62 @@
         return Number(localStorage.getItem(SCHEDULE_KEY)) || 0;
     }
 
+    function placePanel(x, y) {
+        const { clientWidth, clientHeight } = document.documentElement;
+        const { width, height } = panel.getBoundingClientRect();
+        const left = Math.max(0, Math.min(x, clientWidth - width));
+        const top = Math.max(0, Math.min(y, clientHeight - height));
+        panel.style.left = `${left}px`;
+        panel.style.top = `${top}px`;
+        panel.style.bottom = 'auto';
+        return [left, top];
+    }
+
+    function restorePanelPosition() {
+        if (!drag && savedPosition?.length === 2 && savedPosition.every(Number.isFinite)) {
+            placePanel(...savedPosition);
+        }
+    }
+
+    dragHandle.addEventListener('pointerdown', event => {
+        if (drag || event.button !== 0) return;
+        const { left, top } = panel.getBoundingClientRect();
+        dragHandle.setPointerCapture(event.pointerId);
+        drag = { id: event.pointerId, offsetX: event.clientX - left, offsetY: event.clientY - top };
+        event.preventDefault();
+    });
+    dragHandle.addEventListener('pointermove', event => {
+        if (drag?.id === event.pointerId) {
+            drag.position = placePanel(event.clientX - drag.offsetX, event.clientY - drag.offsetY);
+        }
+    });
+
+    function finishDrag(event) {
+        if (drag?.id !== event.pointerId) return;
+        const { position } = drag;
+        drag = null;
+        if (position) {
+            savedPosition = position;
+            localStorage.setItem(POSITION_KEY, position.join(','));
+        }
+        restorePanelPosition();
+    }
+
+    dragHandle.addEventListener('pointerup', finishDrag);
+    dragHandle.addEventListener('pointercancel', finishDrag);
+    dragHandle.addEventListener('lostpointercapture', finishDrag);
+    window.addEventListener('resize', restorePanelPosition);
+
     function render() {
         const next = nextHunt();
         toggle.checked = next > 0;
         const remaining = Math.ceil((next - Date.now()) / 60_000);
         const message = !next ? '已关闭' : remaining > 0 ? `下次约 ${remaining} 分钟后`
             : waiting || '正在检查 Boss 队列';
-        if (status.value !== message) status.value = message;
+        if (status.value !== message) {
+            status.value = message;
+            restorePanelPosition();
+        }
     }
 
     function visible(element) {
@@ -90,6 +163,22 @@
         return Array.from(document.querySelectorAll(selector)).filter(visible);
     }
 
+    function dismissBossSummary(summary = visibleElements(SUMMARY)[0]) {
+        const close = summary?.querySelector('.caixa-acoes > button.primary-button');
+        if (clickable(close)) close.click();
+    }
+
+    const summaryObserver = new MutationObserver(records => {
+        const summaryAdded = records.some(record => Array.from(record.addedNodes).some(node =>
+            node.nodeType === Node.ELEMENT_NODE && (node.matches(SUMMARY) || node.querySelector(SUMMARY))));
+        if (summaryAdded && nextHunt()) dismissBossSummary();
+    });
+
+    function syncSummaryObserver() {
+        if (nextHunt()) summaryObserver.observe(document.body, { childList: true, subtree: true });
+        else summaryObserver.disconnect();
+    }
+
     async function waitFor(find) {
         const deadline = Date.now() + 2500;
         do {
@@ -104,7 +193,7 @@
         const stillDue = () => nextHunt() === scheduledAt;
         let queue = visibleElements(QUEUE)[0];
         const backdrops = visibleElements('.modal-backdrop');
-        const summary = visibleElements('.resumo-da-fila')[0];
+        const summary = visibleElements(SUMMARY)[0];
         let openedQueue = false;
 
         if (visibleElements('button.room-action.velocidade').length) return '等待当前 Boss 或塔层战斗结束';
@@ -115,9 +204,7 @@
                 const entry = visibleElements(ENTRY).find(button => clickable(button) && ENTRY_LABEL.test(label(button)));
                 if (!entry) return '等待 Boss 队列入口可用';
                 if (summary) {
-                    const close = summary.querySelector('.caixa-acoes > button.primary-button');
-                    if (!clickable(close)) return '等待 Boss 战报关闭';
-                    close.click();
+                    dismissBossSummary(summary);
                     if (!await waitFor(() => !visible(summary))) return '等待 Boss 战报关闭';
                 }
                 if (!stillDue() || !clickable(entry)) return '等待 Boss 队列入口可用';
@@ -179,7 +266,11 @@
     async function tick() {
         render();
         const next = nextHunt();
-        if (!next || working || Date.now() < Math.max(next, retryAt)) return;
+        if (!next) return;
+        if (working || Date.now() < Math.max(next, retryAt)) {
+            dismissBossSummary();
+            return;
+        }
         working = true;
         try {
             const run = async () => {
@@ -203,6 +294,7 @@
     function scheduleChanged() {
         retryAt = 0;
         waiting = '';
+        syncSummaryObserver();
         void tick();
     }
 
@@ -217,5 +309,6 @@
     window.addEventListener('pageshow', tick);
     document.addEventListener('visibilitychange', tick);
     setInterval(tick, 5000);
+    syncSummaryObserver();
     void tick();
 })();
